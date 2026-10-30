@@ -680,7 +680,7 @@ class ConvCacheLog:
                ("RAM floor after capture", "ram_after_capture"), ("exceeds available budget", "budget"),
                ("below the", "short"), ("stage CUDA", "estimate"))
     # tfyl: the disk tier (--kv-store): "strata serve: <what>; kv store: k=v k=v ..." after each of its operations
-    KV_STORE = re.compile(r"kv store: ((?:[a-z_]+=[-0-9.]+ ?)+)$")
+    KV_STORE = re.compile(r"kv store: ((?:[a-z0-9_]+=[-0-9.]+ ?)+)$")   # keys have digits too (spent_24h)
     READ_MAX = 1 << 20                                  # at most the last MiB of new lines per read
     # 0.2.25: strata-inkling's own words (ink_serve.h): a conversation parked in host RAM (--slot-cache-mib) and put back, one dropped when the budget is full, and the disk layer
     # (--conversation-cache-dir): on at start, a conversation written to a file, one read back (also after a restart).
