@@ -856,10 +856,27 @@ tables per token). The scaling is fixed for the whole run, because the KV cache 
 
 A request that continues a chat reads only the part after what the engine already holds: the live session, or one of the
 checkpoints in RAM (up to 6, about 118 MB each, taken at the start of each new assistant turn and every 16K prompt tokens). A
-checkpoint is used only when the prompt starts with exactly its tokens and pictures. The oldest checkpoint, in practice
-the end of the system prompt that every chat of a client shares, is kept for good, so a new chat that shares the prefix
-starts after it. A prompt of 2,048 tokens or more is also checkpointed at the end of its system prompt. Claude Code stamps its
+checkpoint is used only when the prompt starts with exactly its tokens and pictures. The checkpoint at the end of the system
+prompt, which every chat of a client shares, is kept for good, so a new chat that shares the prefix starts after it. It is
+found by its turn boundary, not by age: a system prompt that ends past the first 16K periodic checkpoint still keeps its
+root, and the grid checkpoints before it rotate like any other (under `--prompt-cache-spread` the first of them stays).
+Without such a root the oldest checkpoint holds the pin. A prompt of 2,048 tokens or more is also checkpointed at the end of
+its system prompt. Claude Code stamps its
 system prompt with a billing header that changes on every request; the server pins both stamps so the prompt stays the same.
+
+**Forks and branch points (tfyl fork).** Two more places are checkpointed, inside the same `--prompt-cache` count (no
+extra RAM):
+
+- *The newest message*, however long (`STRATA_CACHE_MESSAGE_BOUNDARY=1` upstream caps it at 1,024 tokens; here it is
+  on unless that variable is `0`). An agent that forks a side request off its history leaves its path 3 tokens into
+  the newest user message, past the turn header and the periodic checkpoints, so without this the main line read from
+  token 0 (38-185K tokens in Hermes' traffic). A tool result (`<tool_response>`, `--tool-response-token`, default
+  248066) gets the rotating kind: a tool loop makes one per request. Any other message's checkpoint (the newest
+  only) is kept like a `pin=N` prefix while a side request runs: the main line comes back to exactly its start.
+- *Branch points* (`--branch-checkpoint-grain N`, default 256, `0` = off): a prompt that follows a held path (the live
+  session or a parked conversation) at least 2,048 tokens past where it can resume is read to where it leaves that
+  path, rounded down to N, and checkpointed there. The newest branch checkpoint is kept like a `pin=N` prefix. The
+  log says `branch checkpoint at N tokens`.
 
 | Option | Effect |
 | --- | --- |
@@ -926,6 +943,50 @@ unverified mappings, asynchronous snapshots and diagnostic captures use the orig
 if the image and working block cannot fit without an eviction. The block is temporary; it is not a limit on the engine's
 total host RAM.
 
+### The disk tier (tfyl fork, `--kv-store DIR`)
+
+The engine keeps conversations on disk itself, beside the RAM cache, in one content-addressed store (no proxy, no
+whole-session files).
+
+- *Chunks.* A conversation's K/V is cut into 256-token chunks keyed by a chained hash (the key after j chunks hashes the key
+  after j - 1 with the chunk's token ids, from a seed of everything the bytes depend on: the session file's model and config
+  fingerprints, the geometry, the layer carve, every K/V part's format, the steering mode). A shared prefix is stored once.
+  After each request the chunks below its deepest checkpoint that the store does not hold are written, before the engine reads
+  its next command. A chunk read again with other bytes replaces the stored one (`rewrite_same` / `rewrite_differ`).
+- *Lineage.* Every snapshot carries a chained digest of the chunk payloads below it; a restore takes it only if the stored
+  chunks still match, so a running state is never mounted over K/V it was not computed from (`lineage_skipped`).
+- *Snapshots.* A checkpoint's running state (~118 MB) with the tokens past its whole chunks, stored when it is
+  `--kv-store-min-gain` (4096) tokens past the stored one on its path, or a kept point (a branch point, the newest user
+  message, a pin). It waits in RAM and is written when its conversation leaves the session, when retention drops it, after
+  `--kv-store-idle-s` (300) without requests (the server sends `KVSTORE IDLE` once a minute), at QUIT, or at once when RAM is
+  short. A crash loses only the ones still waiting.
+- *Restore.* A prompt that matches nothing in RAM as deep as the store's deepest snapshot on its path (by 1/64 of it, 256 tokens
+  at least) restores from disk: the chunks and tail into the K/V pools in 32 MiB batches, the running state as the checkpoint it
+  resumes from. A read or digest failure reads the prompt from token 0. Like a parked restore (#2409), a card with under 64 MiB
+  free and no copy stream yet skips it.
+- *One cache across the tiers.* A conversation the store keeps (`--kv-store-min-tokens` or more, text only) parks no K/V image
+  in RAM when another takes the session: its running states (the live tip, the newest user message, the waiting snapshots) go
+  into a RAM pool of at most `--kv-store-pool-mib` (1536, less when RAM is short), and it comes back from the pool and its chunks
+  on disk. Under pressure the lowest-utility state leaves first, to disk when it is not there yet. `--kv-store-ram-park` parks the
+  image as well; `--kv-store-no-pool` writes the snapshots at the switch instead.
+- *Leaving.* The session also leaves a conversation when a prompt leaves the live tokens before their end (a new chat, a fork
+  further back). The tip is kept when it is `--kv-store-min-gain` past the deepest point on its path (`tip_taken` /
+  `tip_skipped`).
+- *What reaches disk.* A state reaches disk only when no deeper state of its conversation is in the pool or on disk (the
+  frontier; fork points are exempt, `snapshot_superseded`). The collection takes the segment with the least live data among the
+  oldest 16 and copies forward only what was used in the last 24 h. `--kv-store-gib-day N` (0 = off) is a rolling write budget:
+  over it, a new conversation is stored only once it reaches `--kv-store-min-tokens` doubled per quarter of the budget it is
+  over, and only fork points that save twice `--kv-store-min-gain` are written as snapshots (`spent_24h`, `admit_min_tokens`,
+  `budget_skipped`, `snapshot_budget_dropped`).
+- *On disk.* Append-only `seg-NNNNNNNN.kvs` files of at most 256 MiB, written with O_DIRECT and no fsync per record; a digest on
+  every header and payload drops a torn write when the store opens (it rebuilds its index from the headers). Over
+  `--kv-store-gib` (100) segments are collected as above.
+- *Limits.* One GPU, `--prompt-cache` > 0, no `--batch` or `--peer-device`, text only, POSIX only. RAM: a 32 MiB staging buffer,
+  a 16 MiB I/O buffer, ~150 bytes a record for the index, and the pool. SAVE / RESTORE still export single conversations.
+- *Metrics.* The engine logs `kv store: k=v ...` after each operation (`written_chunk_bytes`, `written_snapshot_bytes`,
+  `written_gc_bytes` among them); `/metrics` carries it under `conversation_cache.kv_store` and as `strata:kv_store_*`.
+  `KVSTORE STATS` / `KVSTORE FLUSH` answer the same.
+
 ### Session files (disk)
 
 The conversation the engine holds can be saved to a file and restored later, also after a restart of the same engine version,
@@ -946,6 +1007,16 @@ curl -X POST "http://127.0.0.1:8080/slots/0?action=restore" -H "Content-Type: ap
 - `--session-save-reclaim` (engine argument, off by default) lets a save that fails its RAM check first release reconstructible
   host caches (retained K/V, oldest unpinned parked conversations, unpinned checkpoints), and the server waits up to 30 s for
   RAM accounting to catch up. It trades later prefix-cache hits for room to save and cannot guarantee a save.
+- A RESTORE that does not fit its RAM preflight (tfyl fork) first releases the retained K/V and then the oldest unpinned
+  parked conversations, one at a time, and is refused only if it still does not fit. It runs after the file's model and
+  configuration checks, so a file of another model evicts nothing; the live session and its checkpoints are untouched
+  until the restore replaces them. The log says `restore reclaimed N parked, B host bytes`. On by default;
+  `--no-session-restore-reclaim` or `STRATA_SESSION_RESTORE_RECLAIM=0` turns it off. The server does not retry a refused
+  RESTORE.
+- A SAVE (tfyl fork, `--session-resume-only N`, default 4096) writes one running state, the deepest checkpoint's, with the
+  K/V up to it, when the live tail past that checkpoint is at most N tokens: the tail is read again on the next turn anyway,
+  so the second ~118 MB state bought nothing on disk. Same file format; the RAM preflight is one checkpoint copy. A longer
+  tail, no checkpoint, or `-1` saves as upstream.
 - Clients still send their messages and images; the file holds engine state and token identity, not a chat export. A follow-up
   that continues the restored conversation reuses its state; a short tail may be read again. Only the deepest checkpoint is saved.
 - A file is bound to the model files (sampled by size and first and last MiB, not by path) and to the settings that change what
