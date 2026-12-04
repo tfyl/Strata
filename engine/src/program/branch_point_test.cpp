@@ -88,7 +88,10 @@ int main() {
                 while (lens.size() > 6) {
                     std::unique_ptr<bool[]> kf(new bool[keep.size()]);
                     bool any = false;
-                    for (size_t i = 0; i < keep.size(); ++i) any = any || (kf[i] = keep[i]);
+                    for (size_t i = 0; i < keep.size(); ++i) {
+                        kf[i] = keep[i];
+                        any = any || kf[i];
+                    }
                     const size_t v = spread
                         ? conv_cache::spread_victim(lens.data(), stamps.data(), lens.size(), 6, nullptr, any ? kf.get() : nullptr)
                         : conv_cache::eviction_victim(stamps.data(), lens.size(), 6, nullptr, any ? kf.get() : nullptr);
