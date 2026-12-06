@@ -61587,6 +61587,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SESSION_RESTORE_RECLAIM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 5003,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1014"
+   ],
+   "first_commit": "9278c1eca5",
+   "first_date": "2026-12-04",
+   "since": null,
+   "last_commit": "9278c1eca5",
+   "last_date": "2026-12-04",
+   "status": "rollback",
+   "owner": "program",
+   "note": "[tfyl] fork patch (session restore reclaim): on by default, STRATA_SESSION_RESTORE_RECLAIM=0 (or --no-session-restore-reclaim) takes a restore back to upstream's refusal at the RAM floor instead of evicting parked conversations first. [docs/DETAILS.md]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SH_FORK_LATE",
    "backends": [
     "cuda-hip",
