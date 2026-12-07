@@ -1,0 +1,162 @@
+# tfyl fork only (not upstream): the Qwen4-35B-A3B engines for CT 300 (RTX 5070, sm_120), so that neither the devbox
+# nor the CT compiles them. Upstream ships them as one component, strata-q4-lite, with two programs
+# (terminal/strata_control/qwen4_family.py):
+#
+# - strata-q4-lite: the standalone host of the .strata builds (Compact / Balanced / Ultra). It is its own CMake
+#   project in engine/src/q4lite, and the main engine build (tfyl-engine.yml) does not compile it. The recipe is
+#   tools/packaging/build_cuda_linux.sh with SHAPE=q4_lite: Release, the vendored zstd decoder, our one arch.
+# - strata at the q4_lite geometry (-DSTRATA_GEOMETRY=q4_lite): the qwen4exp engine for the Unsloth GGUF builds. It
+#   is the only one of the two that takes a control vector (--control-vector-scaled).
+#
+# Each package is a tarball with the program and a BUILD.json stamp. The run is for a measurement, so nothing installs
+# these packages; the stack keeps running tfyl-engine.yml's engine.
+name: tfyl Qwen4 engines (CUDA sm_120)
+
+on:
+  push:
+    branches: ['tfyl-q4lite/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tfyl-q4lite-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  q4lite:
+    name: strata-q4-lite (.strata builds)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    # 13.0.2: the toolkit of tfyl-engine.yml and of upstream's release; the CT's 13.1 runtime loads it
+    container: nvidia/cuda:13.0.2-devel-ubuntu24.04
+    env:
+      ASSET: strata-q4-lite-linux-x86_64-cuda13-sm120.tar.gz
+    steps:
+      - name: Tools
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends git ca-certificates cmake ninja-build python3 >/dev/null
+          cmake --version | head -1
+          nvcc --version | tail -2
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure (build_cuda_linux.sh's q4lite step, one arch)
+        run: |
+          cmake -G Ninja -S engine/src/q4lite -B build-q4lite -DCMAKE_BUILD_TYPE=Release \
+            -DQ4LITE_CUDA_ARCH=120 -DQ4LITE_VENDORED_ZSTD=ON
+      - name: Build strata-q4-lite
+        run: |
+          # as setup.py and tfyl-engine.yml do: one more try when CUDA 13.0's ptxas fails on a PTX file it just wrote
+          cmake --build build-q4lite --target strata-q4-lite -j "$(nproc)" || {
+            echo "the build stopped: trying it once more"
+            cmake --build build-q4lite --target strata-q4-lite -j "$(nproc)"
+          }
+      - name: Package
+        run: |
+          rm -rf pkg && mkdir pkg
+          cp build-q4lite/strata-q4-lite pkg/
+          ver=$(sed -n 's/^[[:space:]]*project([^)]*VERSION[[:space:]]*\([0-9][0-9.]*\).*/\1/p' engine/CMakeLists.txt | head -1)
+          said=$(pkg/strata-q4-lite --version | head -n 1)
+          echo "strata-q4-lite --version: $said"
+          [ "$said" = "strata-q4-lite $ver" ] || { echo "::error::--version says '$said', not 'strata-q4-lite $ver'"; exit 1; }
+          ldd pkg/strata-q4-lite | grep -E 'cuda|zstd|not found' || true
+          nvcc=$(nvcc --version | tail -1)
+          printf '{\n "program": "strata-q4-lite",\n "version": "%s",\n "archs": [120],\n "tfyl_ci": {"repository": "%s", "run_id": "%s", "commit": "%s", "nvcc": "%s"}\n}\n' \
+            "$ver" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_SHA" "$nvcc" > pkg/BUILD.json
+          cat pkg/BUILD.json
+          tar -C pkg --owner=0 --group=0 --numeric-owner -czf "$ASSET" .
+          sha256sum "$ASSET" > "$ASSET.sha256"
+          {
+            echo "### $ASSET"
+            echo
+            echo "| file | sha256 |"
+            echo "| --- | --- |"
+            echo "| $ASSET | \`$(cut -d' ' -f1 "$ASSET.sha256")\` |"
+            echo "| strata-q4-lite | \`$(sha256sum pkg/strata-q4-lite | cut -d' ' -f1)\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: strata-q4-lite-cuda13-sm120-${{ github.sha }}
+          path: |
+            ${{ env.ASSET }}
+            ${{ env.ASSET }}.sha256
+          retention-days: 30
+          compression-level: 0
+          if-no-files-found: error
+
+  gguf:
+    name: strata at the q4_lite geometry (GGUF builds, control vector)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    container: nvidia/cuda:13.0.2-devel-ubuntu24.04
+    env:
+      ASSET: strata-q4lite-geometry-linux-x86_64-cuda13-sm120.tar.gz
+    steps:
+      - name: Tools
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends git ca-certificates cmake ninja-build python3 >/dev/null
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure (tfyl-engine.yml's definitions + -DSTRATA_GEOMETRY=q4_lite)
+        run: |
+          nvcc=$(command -v nvcc)
+          root=$(dirname "$(dirname "$(readlink -f "$nvcc")")")
+          cmake -G Ninja -S engine -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CCACHE=OFF \
+            -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF -DSTRATA_Q6K_EXPERTS=ON \
+            -DCMAKE_CUDA_ARCHITECTURES=120 "-DCMAKE_CUDA_COMPILER=$nvcc" "-DCUDAToolkit_ROOT=$root" \
+            -DSTRATA_PORTABLE=ON -DSTRATA_GEOMETRY=q4_lite
+      - name: Build strata
+        run: |
+          cmake --build build --target strata -j "$(nproc)" || {
+            echo "the build stopped: trying it once more"
+            cmake --build build --target strata -j "$(nproc)"
+          }
+      - name: Package
+        run: |
+          rm -rf pkg && mkdir pkg
+          cp build/strata pkg/strata
+          if [ -f build/libstrata_kq.so ]; then cp build/libstrata_kq.so pkg/; fi
+          geo=$(pkg/strata --geometry 2>/dev/null | head -n 1 || true)
+          echo "strata --geometry: $geo"
+          [ "$geo" = q4_lite ] || { echo "::error::the engine says --geometry '$geo', not q4_lite"; exit 1; }
+          python3 -B - <<'EOF'
+          import json, os, subprocess, sys
+          sys.path.insert(0, "terminal")
+          import setup
+          ver = setup.source_version()
+          got = setup.binary_engine_version("pkg/strata")
+          if got != ver:
+              sys.exit(f"pkg/strata says engine={got}, but the source builds {ver}")
+          nvcc = subprocess.run(["nvcc", "--version"], capture_output=True, text=True, check=True).stdout.strip().splitlines()[-1]
+          meta = {"source": "local", "version": ver, "archs": [120], "vision": "none", "cuda_dirs": [], "geometry": "q4_lite",
+                  "src": setup.source_hash(setup.ENGINE_SOURCES), "vision_src": None,
+                  "tfyl_ci": {"repository": os.environ["GITHUB_REPOSITORY"], "run_id": os.environ["GITHUB_RUN_ID"],
+                              "commit": os.environ["GITHUB_SHA"], "nvcc": nvcc, "cuda_architectures": "120", "portable": True}}
+          with open("pkg/BUILD.json", "w", encoding="utf-8") as f:
+              json.dump(meta, f, indent=1)
+          print(json.dumps(meta, indent=1))
+          EOF
+          tar -C pkg --owner=0 --group=0 --numeric-owner -czf "$ASSET" .
+          sha256sum "$ASSET" > "$ASSET.sha256"
+          {
+            echo "### $ASSET"
+            echo
+            echo "| file | sha256 |"
+            echo "| --- | --- |"
+            echo "| $ASSET | \`$(cut -d' ' -f1 "$ASSET.sha256")\` |"
+            echo "| strata | \`$(sha256sum pkg/strata | cut -d' ' -f1)\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: strata-q4lite-geometry-cuda13-sm120-${{ github.sha }}
+          path: |
+            ${{ env.ASSET }}
+            ${{ env.ASSET }}.sha256
+          retention-days: 30
+          compression-level: 0
+          if-no-files-found: error
